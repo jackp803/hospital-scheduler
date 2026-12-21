@@ -1,0 +1,12 @@
+services:
+  scheduler:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - scheduler_data:/data
+    env_file: .env
+    restart: unless-stopped
+
+volumes:
+  scheduler_data:

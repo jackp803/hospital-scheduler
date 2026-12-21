@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+dist/
+build/
+*.egg-info/
+
+# Node / Electron (future desktop/)
+node_modules/
+desktop/dist/
+desktop/dist-electron/
+desktop/engine-bin/
+desktop/out/
+desktop/release/
+
+# Local SQLite / runtime data
+*.db
+*.sqlite
+*.sqlite3
+.env
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

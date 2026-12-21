@@ -1,0 +1,98 @@
+name: Build & Release (Windows + macOS Free CI)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test-engine:
+    name: Python Engine & API Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install engine dependencies
+        working-directory: engine
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run pytest
+        working-directory: engine
+        run: pytest -v
+
+  build-desktop:
+    name: Build Desktop (${{ matrix.os_label }})
+    needs: test-engine
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os_label: Windows-x64
+            runner: windows-latest
+            pkg_script: package:win
+            artifact_pattern: desktop/release/*.exe
+          - os_label: macOS-AppleSilicon
+            runner: macos-latest
+            pkg_script: package:mac-arm64
+            artifact_pattern: desktop/release/*.dmg
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install Python engine & PyInstaller
+        working-directory: engine
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Build Python sidecar binary
+        working-directory: engine
+        run: python build_sidecar.py
+
+      - name: Install Electron desktop dependencies
+        working-directory: desktop
+        run: npm install
+
+      - name: Package ${{ matrix.os_label }} installer
+        working-directory: desktop
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: npm run ${{ matrix.pkg_script }}
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: HospitalScheduler-${{ matrix.os_label }}
+          path: ${{ matrix.artifact_pattern }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true
