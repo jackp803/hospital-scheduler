@@ -347,12 +347,6 @@ export interface WebhookTestResult {
   message: string;
 }
 
-export interface ScenarioMeta {
-  key: string;
-  title: string;
-  description: string;
-}
-
 export interface ImportCheckMessage {
   severity: "ERROR" | "WARNING" | "INFO";
   code: string;

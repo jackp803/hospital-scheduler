@@ -193,6 +193,7 @@ class ExistingAssignment(BaseModel):
     is_leader: bool = False
     leave_category: Optional[LeaveCategory] = None
     locked: bool = False
+    assumed_rest: bool = False
     is_external_shift_baseline: bool = False
 
     @model_validator(mode="after")
@@ -290,6 +291,7 @@ class CoordinationItem(BaseModel):
     coordination_id: str
     type: CoordinationType
     reason: str
+    to_shift: Optional[ShiftType] = None
     staff_id: str
     staff_name: str
     date: Date
@@ -345,6 +347,8 @@ class CandidateMetrics(BaseModel):
     cross_shift_staff_count: int
     leave_adjustment_count: int
     backup_leader_count: int
+    target_streak5_count: int = 0
+    target_streak4_count: int = 0
     total_streak5_count: int
     max_streak5_per_staff: int
     total_streak4_count: int
@@ -392,6 +396,7 @@ class GapDiagnosis(BaseModel):
 
 
 class SolveResponse(BaseModel):
+    request_fingerprint: Optional[str] = None
     outcome: SolverOutcomeStatus
     preflight: PreflightReport
     solutions: list[CandidateSolution] = Field(default_factory=list)

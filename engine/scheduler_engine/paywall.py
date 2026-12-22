@@ -42,16 +42,8 @@ def mask_candidate_solution(
         item.model_copy(update={"related_items": [key for key in item.related_items if key in visible_ids]})
         for item in coordination
     ]
-    violations = [
-        item if _visible_message(item.message, cutoff) else item.model_copy(update={"message": "驗證細節於解鎖後顯示。"})
-        for item in solution.validation.violations
-        if item.date is None or item.date <= cutoff
-    ]
     report = solution.validation.model_copy(update={
-        "violations": violations,
-        "incomplete_checks": [
-            message for message in solution.validation.incomplete_checks if _visible_message(message, cutoff)
-        ],
+        "violations": [], "incomplete_checks": [], "staff_summaries": [],
     })
     return solution.model_copy(update={
         "assignments": assignments, "coordination_items": coordination, "validation": report,

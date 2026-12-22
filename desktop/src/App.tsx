@@ -2,9 +2,8 @@ import React, { useEffect, useState } from "react";
 import {
   AlertTriangle,
   Award,
-  BarChart3,
+  BookOpen,
   CalendarRange,
-  CalendarPlus,
   CalendarDays,
   Plus,
   CheckCircle2,
@@ -19,7 +18,6 @@ import {
   Play,
   Settings,
   ShieldCheck,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { api, ApiError } from "./api";
@@ -29,6 +27,7 @@ import { CoordinationPanel } from "./components/CoordinationPanel";
 import { DataAndImportTab } from "./components/DataAndImportTab";
 import { RulesTab } from "./components/RulesTab";
 import { ScheduleGrid } from "./components/ScheduleGrid";
+import { UserGuideModal } from "./components/UserGuideModal";
 import { MonthlySetupModal } from "./components/MonthlySetupModal";
 import { MonthlyInputGrid } from "./components/MonthlyInputGrid";
 import {
@@ -39,7 +38,6 @@ import {
   type CoordinationFeedback,
   type ProjectListItem,
   type ProjectRecord,
-  type ScenarioMeta,
   type ScheduleAssignment,
   type ScheduleRequest,
   type ValidationReport,
@@ -53,7 +51,8 @@ export default function App() {
   const [adminOpen, setAdminOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [engineReady, setEngineReady] = useState(false);
-  const [scenarios, setScenarios] = useState<ScenarioMeta[]>([]);
+  const [guideOpen, setGuideOpen] = useState(false);
+  const openGuide = () => { setSidebarOpen(false); setGuideOpen(true); };
   const [projects, setProjects] = useState<ProjectListItem[]>([]);
   const [project, setProject] = useState<ProjectRecord | null>(null);
   const [activeTab, setActiveTab] = useState<TabId>("compare");
@@ -134,17 +133,6 @@ export default function App() {
     return () => window.removeEventListener("beforeunload", warn);
   }, [Boolean(draft)]);
 
-  const refreshAll = async (selectId?: string) => {
-    const [sc, list] = await Promise.all([api.listScenarios(), api.listProjects()]);
-    setScenarios(sc);
-    setProjects(list);
-    if (selectId) {
-      await loadProject(selectId);
-    } else if (list.length > 0 && !project) {
-      await loadProject(list[0].project_id);
-    }
-  };
-
   useEffect(() => {
     let cancelled = false;
     (async () => {
@@ -162,10 +150,9 @@ export default function App() {
             if (!cancelled) showToast("err", "無法開啟專屬連結，請確認網址完整或稍後再試。");
           }
         }
-        const [sc, list] = await Promise.all([api.listScenarios(), api.listProjects()]);
+        const list = await api.listProjects();
         const initial = pickup ?? (!token && list.length ? await api.getProject(list[0].project_id) : null);
         if (cancelled) return;
-        setScenarios(sc);
         setProjects(list);
         if (initial) selectProject(initial);
         setEngineReady(true);
@@ -237,20 +224,6 @@ export default function App() {
       setUndoStack([]);
       setRedoStack([]);
     } finally { setBusy(false); }
-  };
-
-  const handleCreateScenario = async (key: string) => {
-    setBusy(true);
-    try {
-      const created = await api.createFromScenario(key);
-      await refreshAll(created.project_id);
-      setActiveTab("compare");
-      showToast("ok", `已載入範例專案「${created.name}」，可點擊右上角「自動排班」立即計算！`);
-    } catch (err) {
-      showToast("err", err instanceof Error ? err.message : "建立範例專案失敗");
-    } finally {
-      setBusy(false);
-    }
   };
 
   const handleSolve = async (input?: ScheduleRequest | null) => {
@@ -435,7 +408,7 @@ export default function App() {
   const solveRes = project?.latest_solve ?? null;
   const solutions = solveRes?.solutions ?? [];
   const newMonthlyButton = <button className="btn btn-primary monthly-create" disabled={busy || !engineReady}
-    onClick={() => navigate(() => { setSidebarOpen(false); setMonthlySetup(true); })}><CalendarPlus size={17} /> 新增月度排班</button>;
+    onClick={() => navigate(() => { setSidebarOpen(false); setMonthlySetup(true); })}><Plus size={17} aria-hidden="true" /> 新增月度排班</button>;
 
   const toastMessage = toast && (
     <div role="status" className={`toast banner ${toast.kind === "ok" ? "banner-ok" : toast.kind === "err" ? "banner-err" : "banner-info"}`}>
@@ -452,7 +425,7 @@ export default function App() {
           <div className="brand">
             <div className="brand-badge"><CalendarDays size={23} /></div>
             <div>
-              <h1>醫院三班排班系統</h1>
+              <h1>排班軟體</h1>
               <p className={engineReady ? "ready" : ""}>{engineReady ? web ? "線上排班引擎就緒" : "本機離線引擎就緒" : "引擎連線中…"}</p>
             </div>
             {web && <button className="web-nav-toggle" aria-label="關閉專案選單" onClick={() => setSidebarOpen(false)}><X size={18} /></button>}
@@ -462,7 +435,7 @@ export default function App() {
           <div className="sidebar-section-title">排班專案 ({projects.length})</div>
           {projects.length === 0 ? (
             <div className="sidebar-empty">
-              尚無專案，請從下方載入醫院範例情境開始體驗。
+              建立月度排班後，專案會顯示在這裡。
             </div>
           ) : (
             projects.map((p) => (
@@ -482,25 +455,10 @@ export default function App() {
               </div>
             ))
           )}
-
-          <div className="sidebar-section-title" style={{ marginTop: 18 }}>
-            <Sparkles size={11} style={{ verticalAlign: "middle", marginRight: 4 }} />
-            快速建立醫院模擬情境
-          </div>
-          {scenarios.map((sc) => (
-            <button
-              key={sc.key}
-              className="scenario-btn"
-              disabled={busy || !engineReady}
-              onClick={() => navigate(() => handleCreateScenario(sc.key))}
-              title={sc.description}
-            >
-              <Plus size={13} /> {sc.title}
-            </button>
-          ))}
         </div>
+        <button className="sidebar-guide" onClick={openGuide}><BookOpen size={17} /> 使用說明</button>
         {web ? <footer className="web-footer">
-          <div><ShieldCheck size={14} /> 可使用代號排班・專屬連結僅您持有</div>
+          <div><ShieldCheck size={14} /> 可用代號排班，請妥善保管專屬連結</div>
           <button onClick={() => { setSidebarOpen(false); location.hash = "admin"; }}><KeyRound size={13} /> 管理後台</button>
         </footer> : toastMessage}
       </aside>
@@ -510,7 +468,11 @@ export default function App() {
         <header className="topbar">
           <div className="topbar-title">
             <h2>{web && <button className="web-nav-toggle" aria-label="專案選單" aria-expanded={sidebarOpen} onClick={() => setSidebarOpen(true)}><Menu size={20} /></button>}
-              {project ? project.name : "歡迎使用醫院三班共用排班系統"}</h2>
+              <span>{project ? project.name : "歡迎使用排班軟體"}</span>
+              <button className="topbar-guide" onClick={openGuide} title="使用說明" aria-label="使用說明">
+                <BookOpen size={17} />
+              </button>
+            </h2>
             {project && (
               <div className="topbar-sub">
                 <span>
@@ -595,18 +557,19 @@ export default function App() {
         <main className="content">
           {!project ? (
             <div className="card welcome">
-              <BarChart3 size={42} color="var(--primary)" style={{ marginBottom: 12 }} />
-              <h2 style={{ margin: "0 0 8px" }}>醫院三班共用排班系統{!web && "（Mac & Windows 離線桌面版）"}</h2>
-              <p style={{ color: "var(--text-muted)", marginBottom: 18 }}>
-                內建 OR-Tools CP-SAT 限制規劃引擎與獨立規則驗證器。支援兩週至少休四天、最多連五、減少連四/連五、假日休假平均、候補 Leader 最小化，以及跨班協調時的原班規則自動保護。
-              </p>
-              {newMonthlyButton}
+              <div className="welcome-icon"><CalendarDays size={32} /></div>
+              <h2>排班軟體</h2>
+              <p>智慧排班・多方案比較・可選護理與特製規則</p>
+              <div className="welcome-actions">
+                {newMonthlyButton}
+                <button className="btn" onClick={openGuide}><BookOpen size={17} /> 查看使用說明</button>
+              </div>
             </div>
           ) : (
             <>
               {activeTab === "input" && <MonthlyInputGrid key={project.project_id}
                 request={draft ?? project.request} initiallyEditing={!project.latest_solve}
-                busy={busy || monthlySetup} dirty={Boolean(draft)} onChange={setDraft}
+                busy={busy || monthlySetup || guideOpen} dirty={Boolean(draft)} onChange={setDraft}
                 onSave={() => navigate(() => showToast("ok", "已儲存月度排班輸入"))}
                 onSaveAndSolve={handleSolve} />}
               {/* Tab 1: Multi-Solution Comparison */}
@@ -825,6 +788,9 @@ export default function App() {
           showToast("ok", "已建立月度排班，可直接輸入角色與班休。");
         }} />}
       </div>
+      {guideOpen && <UserGuideModal webMode={web} previewDays={previewDays} price={price}
+        bankName={config?.bank_code === "824" ? "LINE Bank" : config?.bank_name}
+        onClose={() => setGuideOpen(false)} />}
       {web && toastMessage}
       {web && project && paymentOpen && <PaymentModal key={project.project_id} projectId={project.project_id}
         onClose={() => setPaymentOpen(false)} onUnlocked={reloadUnlocked} />}

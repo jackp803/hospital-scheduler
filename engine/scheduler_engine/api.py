@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import calendar
+import hashlib
 import hmac
 import json
 import logging
@@ -13,7 +14,7 @@ import re
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 from urllib.parse import quote
 from urllib.request import Request as URLRequest, urlopen
 
@@ -33,6 +34,7 @@ from .models import (
     CellState,
     CoordinationFeedback,
     CoordinationItem,
+    CoordinationType,
     DailyShiftDemand,
     ExistingAssignment,
     LaborSystem,
@@ -56,7 +58,7 @@ from .paywall import (
     preview_cutoff,
 )
 from .scenarios import ALL_SCENARIOS
-from .solver import solve_schedule
+from .solver import candidate_metrics, solve_schedule
 from .validator import daterange, get_aligned_windows, validate_schedule
 
 SCENARIO_META = {
@@ -104,6 +106,13 @@ class CreateMonthlyProjectBody(BaseModel):
     max_consecutive_work_days: int = Field(5, ge=1, le=14)
     min_rest_hours_between_shifts: float = Field(11.0, ge=0.0, le=48.0)
     auto_assume_prior_rest: bool = True
+    preset_mode: Literal["nursing", "general"] = "nursing"
+    require_leader: Optional[bool] = None
+    avoid_long_streaks: bool = True
+    fair_holidays: bool = True
+    enable_mentoring: Optional[bool] = None
+    enforce_statutory_leave_types: bool = False
+    enable_coordination_search: bool = True
 
     @model_validator(mode="after")
     def _check_staffing_bounds(self) -> CreateMonthlyProjectBody:
@@ -137,6 +146,32 @@ class FeedbackBody(BaseModel):
 
 class ExportBody(BaseModel):
     solution: CandidateSolution
+
+
+class PublicProject(ProjectRecord):
+    latest_solve_stale: bool = False
+
+
+def _fingerprint(request: ScheduleRequest) -> str:
+    return hashlib.sha256(request.model_dump_json().encode()).hexdigest()
+
+
+def _solve(request: ScheduleRequest) -> SolveResponse:
+    result = solve_schedule(request)
+    result.request_fingerprint = _fingerprint(request)
+    return result
+
+
+def _verified_solution(rec: ProjectRecord, solution: CandidateSolution, report: ValidationReport) -> CandidateSolution:
+    # Objective values are only available for unmodified, server-generated schedules.
+    score = 0
+    if rec.latest_solve and rec.latest_solve.request_fingerprint == _fingerprint(rec.request):
+        for original in rec.latest_solve.solutions:
+            if original.solution_id == solution.solution_id and original.assignments == solution.assignments:
+                score = original.metrics.objective_score
+                break
+    metrics = candidate_metrics(rec.request, solution.assignments, solution.coordination_items, report, score)
+    return solution.model_copy(update={"validation": report, "status": report.status, "metrics": metrics})
 
 
 class WebSolveResponse(SolveResponse):
@@ -226,8 +261,7 @@ def create_app(
     if admin_secret is None:
         admin_secret = os.getenv("SCHEDULER_ADMIN_SECRET")
         if admin_secret is None and web_mode:
-            admin_secret = "admin1234"
-            _logger.warning("SCHEDULER_ADMIN_SECRET is unset; web mode uses the default admin secret")
+            _logger.warning("SCHEDULER_ADMIN_SECRET is unset; web administration disabled")
     if webhook_secret is None:
         webhook_secret = os.getenv("SCHEDULER_WEBHOOK_SECRET", "")
     if static_dir is None:
@@ -249,7 +283,7 @@ def create_app(
             yield
 
     app = FastAPI(
-        title="醫院三班共用排班引擎 API",
+        title="排班軟體 API",
         version="0.2.0",
         lifespan=lifespan,
     )
@@ -314,7 +348,11 @@ def create_app(
             preview_cutoff_date=cutoff.isoformat(), masked_days_count=count,
         )
 
-    def public_project(rec: ProjectRecord) -> ProjectRecord:
+    def public_project(rec: ProjectRecord) -> PublicProject:
+        rec = PublicProject(
+            **dict(rec),
+            latest_solve_stale=bool(rec.latest_solve and rec.latest_solve.request_fingerprint != _fingerprint(rec.request)),
+        )
         if not web_mode or rec.is_unlocked:
             solve = public_solve(rec, rec.latest_solve) if rec.latest_solve is not None else None
             return rec.model_copy(update={"latest_solve": solve, "is_unlocked": True})
@@ -363,7 +401,7 @@ def create_app(
             for k in ALL_SCENARIOS
         ]
 
-    @app.post("/api/projects/from-scenario/{scenario_key}", response_model=ProjectRecord)
+    @app.post("/api/projects/from-scenario/{scenario_key}", response_model=PublicProject)
     def create_from_scenario(scenario_key: str) -> ProjectRecord:
         if scenario_key not in ALL_SCENARIOS:
             raise HTTPException(status_code=404, detail=f"找不到情境：{scenario_key}")
@@ -378,11 +416,11 @@ def create_app(
         text = request.headers.get("X-Project-Tokens") or request.query_params.get("tokens", "")
         return db.list_projects({token.strip() for token in text.split(",") if token.strip()})
 
-    @app.post("/api/projects", response_model=ProjectRecord)
+    @app.post("/api/projects", response_model=PublicProject)
     def create_project(body: CreateProjectBody) -> ProjectRecord:
         return public_project(db.create_project(name=body.name, request=body.request, description=body.description))
 
-    @app.post("/api/projects/create-monthly", response_model=ProjectRecord)
+    @app.post("/api/projects/create-monthly", response_model=PublicProject)
     def create_monthly_project(body: CreateMonthlyProjectBody) -> ProjectRecord:
         staff_names = [name for name in map(str.strip, body.staff_names) if name]
         if not staff_names:
@@ -408,19 +446,28 @@ def create_app(
             ideal_staff = min(max(body.min_staff, 6), body.max_staff)
         demands = [
             DailyShiftDemand(
-                date=day, shift=shift, min_staff=body.min_staff, max_staff=body.max_staff, ideal_staff=ideal_staff
+                date=day, shift=shift, min_staff=body.min_staff, max_staff=body.max_staff, ideal_staff=ideal_staff,
+                require_leader=body.require_leader if body.require_leader is not None else body.preset_mode == "nursing",
+                min_mentors_per_junior=0.5 if body.enable_mentoring else 0,
+                max_junior_staff=max(1, body.min_staff // 2) if body.enable_mentoring else None,
             )
             for day in period_dates
             for shift in target_shifts
         ]
         rules = SchedulingRules(
             labor_system=body.labor_system,
+            enforce_statutory_leave_types=body.enforce_statutory_leave_types,
             cycle_anchor_date=anchor,
             min_off_days_per_14d=body.min_off_days_per_14d,
             max_consecutive_work_days=body.max_consecutive_work_days,
             min_rest_hours_between_shifts=body.min_rest_hours_between_shifts,
             holidays=[day for day in period_dates if day.weekday() in (5, 6)],
         )
+        if not body.avoid_long_streaks:
+            rules.weights.streak5_total = rules.weights.streak5_concentration = 0
+            rules.weights.streak4_total = rules.weights.streak4_concentration = 0
+        if not body.fair_holidays:
+            rules.weights.holiday_fairness_spread = rules.weights.holiday_fairness_dev = 0
         prior_history = []
         if body.auto_assume_prior_rest:
             try:
@@ -433,7 +480,8 @@ def create_app(
             prior_dates = daterange(earliest_needed, period_start - timedelta(days=1))
             prior_history = [
                 ExistingAssignment(
-                    staff_id=member.staff_id, date=day, state=CellState.OFF, leave_category=LeaveCategory.REST_DAY
+                    staff_id=member.staff_id, date=day, state=CellState.OFF, assumed_rest=True,
+                    leave_category=LeaveCategory.REST_DAY
                 )
                 for member in staff
                 for day in prior_dates
@@ -447,23 +495,24 @@ def create_app(
             demands=demands,
             prior_history=prior_history,
             rules=rules,
+            enable_coordination_search=body.enable_coordination_search,
         )
         shift_name = request.shift_definitions[primary_shift].name.removesuffix("班")
         name = (body.name or "").strip() or f"{year:04d}年{month:02d}月 {shift_name}排班"
         return public_project(db.create_project(name=name, request=request, description=body.description))
 
-    @app.get("/api/projects/by-token/{access_token}", response_model=ProjectRecord)
+    @app.get("/api/projects/by-token/{access_token}", response_model=PublicProject)
     def get_project_by_token(access_token: str) -> ProjectRecord:
         rec = db.get_project_by_token(access_token)
         if rec is None:
             raise HTTPException(status_code=404, detail="找不到指定排班專案")
         return public_project(rec)
 
-    @app.get("/api/projects/{project_id}", response_model=ProjectRecord)
+    @app.get("/api/projects/{project_id}", response_model=PublicProject)
     def get_project(rec: ProjectRecord = Depends(require_project)) -> ProjectRecord:
         return public_project(rec)
 
-    @app.put("/api/projects/{project_id}", response_model=ProjectRecord)
+    @app.put("/api/projects/{project_id}", response_model=PublicProject)
     def update_project(body: UpdateProjectBody, project: ProjectRecord = Depends(require_project)) -> ProjectRecord:
         rec = db.update_project(
             project_id=project.project_id,
@@ -490,7 +539,7 @@ def create_app(
     def import_preview(payload: ImportPayload, rec: ProjectRecord = Depends(require_project)) -> ImportPreviewResult:
         return preview_import(rec.request, payload)
 
-    @app.post("/api/projects/{project_id}/import/commit", response_model=ProjectRecord)
+    @app.post("/api/projects/{project_id}/import/commit", response_model=PublicProject)
     def import_commit(payload: ImportPayload, rec: ProjectRecord = Depends(require_project)) -> ProjectRecord:
         check = preview_import(rec.request, payload)
         if not check.can_commit:
@@ -509,7 +558,7 @@ def create_app(
 
     @app.post("/api/projects/{project_id}/solve", response_model=WebSolveResponse)
     def run_solve(rec: ProjectRecord = Depends(require_project)) -> WebSolveResponse:
-        resp = solve_schedule(rec.request)
+        resp = _solve(rec.request)
         db.save_solve_run(rec.project_id, resp)
         return public_solve(rec, resp)
 
@@ -520,8 +569,21 @@ def create_app(
     @app.post("/api/projects/{project_id}/coordination/feedback")
     def submit_coordination_feedback(body: FeedbackBody, rec: ProjectRecord = Depends(require_project)) -> dict:
         fb = body.feedback
-        # Replace existing feedback with same coordination_id if present
-        fbs = [x for x in rec.request.coordination_feedbacks if x.coordination_id != fb.coordination_id]
+        # Modern IDs bind the proposal to its destination. Legacy sequence IDs
+        # are still accepted and disambiguated by the logical target below.
+        if any(fb.coordination_id.startswith(f"COORD-{kind.value}-") for kind in CoordinationType):
+            destinations = [sh for sh in ShiftType if fb.coordination_id ==
+                            f"COORD-{fb.type.value}-{fb.staff_id}-{fb.date.isoformat()}-{sh.value}"]
+            if not destinations or fb.to_shift not in (None, destinations[0]):
+                raise HTTPException(status_code=400, detail="協調單編號與人員、日期、類別或班別不符。")
+            if fb.type != CoordinationType.LEAVE_ADJUSTMENT:
+                fb = fb.model_copy(update={"to_shift": destinations[0]})
+        # Older clients may reuse a sequence number for unrelated actions.
+        fbs = [
+            x for x in rec.request.coordination_feedbacks
+            if (x.coordination_id, x.staff_id, x.date, x.type)
+            != (fb.coordination_id, fb.staff_id, fb.date, fb.type)
+        ]
         fbs.append(fb)
         updated_req = rec.request.model_copy(update={"coordination_feedbacks": fbs})
         updated_rec = db.update_project(
@@ -532,14 +594,14 @@ def create_app(
         assert updated_rec is not None
         if not body.auto_re_solve:
             return {"project": public_project(updated_rec), "solve": None}
-        solve_res = solve_schedule(updated_rec.request)
+        solve_res = _solve(updated_rec.request)
         db.save_solve_run(rec.project_id, solve_res)
         project = db.get_project(rec.project_id)
         if project is None:
             raise HTTPException(status_code=404, detail="找不到指定排班專案")
         return {"project": public_project(project), "solve": public_solve(updated_rec, solve_res)}
 
-    @app.post("/api/projects/{project_id}/confirm", response_model=ProjectRecord)
+    @app.post("/api/projects/{project_id}/confirm", response_model=PublicProject)
     def confirm_official(body: ConfirmBody, rec: ProjectRecord = Depends(require_unlocked)) -> ProjectRecord:
         # Independent server-side re-validation before allowing official confirmation!
         report = validate_schedule(rec.request, body.solution.assignments, body.solution.coordination_items)
@@ -552,14 +614,18 @@ def create_app(
                     "請先修正所有違規並完成待協調事項。"
                 ),
             )
-        verified_solution = body.solution.model_copy(update={"validation": report, "status": report.status})
+        verified_solution = _verified_solution(rec, body.solution, report)
         saved = db.save_official_schedule(rec.project_id, verified_solution)
         assert saved is not None
         return public_project(saved)
 
     @app.post("/api/projects/{project_id}/export/excel")
     def export_excel(body: ExportBody, rec: ProjectRecord = Depends(require_unlocked)) -> Response:
-        xlsx_bytes = export_schedule_to_xlsx_bytes(rec.name, rec.request, body.solution)
+        report = validate_schedule(rec.request, body.solution.assignments, body.solution.coordination_items)
+        if not report.passed:
+            raise HTTPException(status_code=400, detail="班表有硬性錯誤，請先修正再匯出。")
+        verified = _verified_solution(rec, body.solution, report)
+        xlsx_bytes = export_schedule_to_xlsx_bytes(rec.name, rec.request, verified)
         filename = quote(f"{rec.name}_{body.solution.solution_id}.xlsx")
         return Response(
             content=xlsx_bytes,

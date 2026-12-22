@@ -14,6 +14,7 @@ Supports:
 
 from __future__ import annotations
 
+import math
 import time
 from dataclasses import dataclass
 from datetime import date, timedelta
@@ -31,6 +32,7 @@ from .models import (
     DailyShiftDemand,
     ExistingAssignment,
     GapDiagnosis,
+    LaborSystem,
     LeaveCategory,
     LeaveLockLevel,
     ObjectiveWeights,
@@ -41,9 +43,10 @@ from .models import (
     SolveResponse,
     SolverOutcomeStatus,
     StaffMember,
+    ValidationReport,
 )
 from .preflight import run_preflight
-from .validator import daterange, get_aligned_windows, validate_schedule
+from .validator import daterange, get_aligned_windows, resolve_locks, validate_schedule
 
 
 @dataclass(frozen=True)
@@ -108,6 +111,10 @@ def _forbidden_shift_pairs(request: ScheduleRequest) -> set[tuple[ShiftType, Shi
     min_rest = request.rules.min_rest_hours_between_shifts
     defs = request.shift_definitions
     forbidden: set[tuple[ShiftType, ShiftType]] = set()
+    for s1 in ShiftType:
+        for s2 in ShiftType:
+            if s1 not in defs or s2 not in defs:
+                forbidden.add((s1, s2))
     for s1, d1 in defs.items():
         for s2, d2 in defs.items():
             rest_hours = ((1440 + d2.start_offset_minutes) - d1.end_offset_minutes) / 60.0
@@ -138,56 +145,43 @@ def _build_and_solve_single(
     external_baseline_by_key: dict[tuple[str, date], ExistingAssignment] = {}
     external_shifts_present: set[ShiftType] = set()
     external_staff_ids: set[str] = set()
-    locked_by_key: dict[tuple[str, date], ExistingAssignment] = {}
+    locked_by_key, conflicts = resolve_locks(request)
+    if conflicts:
+        return SolverOutcomeStatus.INFEASIBLE, None, None
 
     for ex in request.existing_assignments:
         if ex.date not in period_set:
             continue
-        if ex.locked:
-            locked_by_key[(ex.staff_id, ex.date)] = ex
         if ex.is_external_shift_baseline:
             external_baseline_by_key[(ex.staff_id, ex.date)] = ex
             external_staff_ids.add(ex.staff_id)
             if ex.state == CellState.WORK and ex.shift is not None and ex.shift not in target_shift_set:
                 external_shifts_present.add(ex.shift)
 
-    # Active shifts in this model
-    if strategy.allow_cross_shift:
-        active_shifts = list(dict.fromkeys(target_shifts + sorted(external_shifts_present, key=lambda x: x.value)))
-    else:
-        active_shifts = list(target_shifts)
-    active_shift_set = set(active_shifts)
-
     # Process coordination feedbacks
     approved_leave_overrides: set[tuple[str, date]] = set()
     approved_cross_shifts: set[tuple[str, date, ShiftType]] = set()
+    approved_backfills = set()
     rejected_moves: set[tuple[str, date, Optional[ShiftType]]] = set()
 
     for fb in request.coordination_feedbacks:
         if fb.decision in (CoordinationDecision.APPROVED, CoordinationDecision.CONDITIONAL):
             if fb.type == CoordinationType.LEAVE_ADJUSTMENT:
                 approved_leave_overrides.add((fb.staff_id, fb.date))
-            elif fb.to_shift is not None:
-                approved_cross_shifts.add((fb.staff_id, fb.date, fb.to_shift))
-                active_shift_set.add(fb.to_shift)
-            for cond in fb.condition_assignments:
-                if cond.date in period_set:
-                    locked_by_key[(cond.staff_id, cond.date)] = cond
+            elif fb.to_shift is not None and fb.date in period_set:
+                approved = approved_backfills if fb.type == CoordinationType.CHAIN_SWAP else approved_cross_shifts
+                approved.add((fb.staff_id, fb.date, fb.to_shift))
         elif fb.decision == CoordinationDecision.REJECTED:
             rejected_moves.add((fb.staff_id, fb.date, fb.to_shift))
 
-    # Determine staff in model scope
-    approved_cross_staff_ids = {sid for (sid, _d, _sh) in approved_cross_shifts}
-    scope_staff: list[StaffMember] = []
-    for s in active_staff_all:
-        if s.home_shift in target_shift_set:
-            scope_staff.append(s)
-        elif s.staff_id in approved_cross_staff_ids:
-            scope_staff.append(s)
-        elif strategy.allow_cross_shift and (
-            s.staff_id in external_staff_ids or any(ts in s.support_shifts for ts in target_shifts)
-        ):
-            scope_staff.append(s)
+    # Freeze the complete scope before creating variables, including the source roster.
+    approved_moves = approved_cross_shifts | approved_backfills
+    included = external_staff_ids | {sid for sid, _ in locked_by_key} | {sid for sid, _, _ in approved_moves}
+    scope_staff = [s for s in active_staff_all if s.home_shift in target_shift_set or s.staff_id in included]
+    active_shift_set = target_shift_set | external_shifts_present | {sh for _, _, sh in approved_moves}
+    active_shift_set.update(ex.shift for ex in locked_by_key.values() if ex.state == CellState.WORK and ex.shift)
+    active_shift_set.update(s.home_shift for s in scope_staff if s.staff_id in external_staff_ids)
+    active_shifts = target_shifts + sorted(active_shift_set - target_shift_set, key=lambda sh: sh.value)
 
     if not scope_staff:
         return SolverOutcomeStatus.INFEASIBLE, None, None
@@ -249,6 +243,8 @@ def _build_and_solve_single(
     is_work: dict[tuple[str, date], cp_model.IntVar] = {}
     is_off: dict[tuple[str, date], cp_model.IntVar] = {}
 
+    is_reg_off = {}
+    is_rest_day = {}
     leave_adj_vars: list[tuple[str, date, cp_model.IntVar]] = []
     cross_shift_vars: list[tuple[str, date, ShiftType, cp_model.IntVar]] = []
     chain_swap_vars: list[tuple[str, date, Optional[ShiftType], cp_model.IntVar]] = []
@@ -286,6 +282,13 @@ def _build_and_solve_single(
                     elif not (strategy.allow_cross_shift or is_approved_cross or is_locked_same):
                         model.Add(wvar == 0)
 
+                if s.home_shift not in target_shift_set and not is_locked_same:
+                    if ext_base is None or ext_base.state not in (CellState.OFF, CellState.WORK):
+                        model.Add(wvar == 0)
+                    elif is_home and ext_base.state == CellState.OFF and not strategy.allow_cross_shift:
+                        if (s.staff_id, d, sh) not in approved_backfills:
+                            model.Add(wvar == 0)
+
                 # Rejected feedback exclusion
                 if (s.staff_id, d, sh) in rejected_moves or (s.staff_id, d, None) in rejected_moves:
                     model.Add(wvar == 0)
@@ -302,10 +305,18 @@ def _build_and_solve_single(
             is_off[(s.staff_id, d)] = io
             model.Add(iw + io == 1)
 
-            if not request.rules.allow_multiple_shifts_per_day:
-                model.Add(sum(day_work_vars) == iw)
-            else:
-                model.AddMaxEquality(iw, day_work_vars)
+            # The output and rest-check contract has one cell per person/day.
+            model.Add(sum(day_work_vars) == iw)
+            if request.rules.enforce_statutory_leave_types:
+                key = (s.staff_id, d)
+                reg = is_reg_off[key] = model.NewBoolVar(f"regular_{s.staff_id}_{d}")
+                rest = is_rest_day[key] = model.NewBoolVar(f"rest_{s.staff_id}_{d}")
+                category = lv_info[1] if lv_info else (locked_ex.leave_category if locked_ex else None)
+                if category is None:
+                    model.Add(reg + rest == io)
+                else:
+                    model.Add(reg == (io if category == LeaveCategory.REGULAR_OFF else 0))
+                    model.Add(rest == (io if category == LeaveCategory.REST_DAY else 0))
 
             # Mandatory / Requested leave constraints
             if lv_info is not None:
@@ -334,7 +345,8 @@ def _build_and_solve_single(
                 if ext_base.state == CellState.WORK and ext_base.shift in active_shift_set:
                     base_w = work[(s.staff_id, d, ext_base.shift)]
                     changed = model.NewBoolVar(f"extchg_{s.staff_id}_{d.isoformat()}")
-                    model.Add(changed == 1 - base_w)
+                    base_lead = leader[(s.staff_id, d, ext_base.shift)]
+                    model.Add(changed == (1 - base_lead if ext_base.is_leader else 1 - base_w + base_lead))
                     baseline_diff_vars.append(changed)
                     # If external staff stops working their home shift WITHOUT moving to target shift,
                     # that's an external modification too
@@ -343,7 +355,7 @@ def _build_and_solve_single(
                     # External staff was OFF; if assigned to their home shift, it's a chain-swap backfill!
                     if s.home_shift in active_shift_set:
                         backfill = work[(s.staff_id, d, s.home_shift)]
-                        baseline_diff_vars.append(backfill)
+                        baseline_diff_vars.append(iw)
                         chain_swap_vars.append((s.staff_id, d, None, backfill))
 
     # 1. Daily shift demands (headcount, leader, experience & mentoring)
@@ -362,6 +374,8 @@ def _build_and_solve_single(
 
         if dm.require_leader:
             model.Add(sum(day_l) == 1)
+        else:
+            model.Add(sum(day_l) <= 1)
 
         # Experience constraints
         if dm.min_independent_staff > 0:
@@ -373,7 +387,8 @@ def _build_and_solve_single(
             model.Add(sum(junior_vars) <= dm.max_junior_staff)
 
         if dm.min_mentors_per_junior > 0 and junior_vars:
-            ratio_scaled = int(round(dm.min_mentors_per_junior * 100))
+            required = [min(len(scope_staff) + 1, math.ceil(n * dm.min_mentors_per_junior - 1e-9))
+                        for n in range(len(junior_vars) + 1)]
             if dm.leader_can_mentor:
                 mentor_expr = sum(work[(s.staff_id, d, sh)] for s in scope_staff if s.can_mentor)
             else:
@@ -382,7 +397,11 @@ def _build_and_solve_single(
                     for s in scope_staff
                     if s.can_mentor
                 )
-            model.Add(100 * mentor_expr >= ratio_scaled * sum(junior_vars))
+            juniors = model.NewIntVar(0, len(junior_vars), f"juniors_{sh}_{d}")
+            mentors = model.NewIntVar(0, len(scope_staff), f"mentors_{sh}_{d}")
+            model.Add(juniors == sum(junior_vars))
+            model.AddElement(juniors, required, mentors)
+            model.Add(mentor_expr >= mentors)
 
         if dm.ideal_staff is not None:
             dev = model.NewIntVar(0, len(scope_staff), f"ideal_dev_{d.isoformat()}_{sh.value}")
@@ -509,6 +528,28 @@ def _build_and_solve_single(
                     prior_work_cnt + sum(is_work[(s.staff_id, d)] for d in period_in_w) <= max_work_14
                 )
 
+        if request.rules.enforce_statutory_leave_types:
+            thresholds = {
+                LaborSystem.STANDARD: [(7, 1, 2)],
+                LaborSystem.FLEX_2W: [(7, 1, 1), (14, 2, 4)],
+                LaborSystem.FLEX_4W: [(14, 2, 2), (28, 4, 8)],
+            }[request.rules.labor_system]
+            for size, min_reg, min_total in thresholds:
+                for start, end in get_aligned_windows(
+                    request.period_start, request.period_end, request.rules.cycle_anchor_date, size
+                ):
+                    keys = [(s.staff_id, d) for d in daterange(start, end)]
+                    current = [k for k in keys if k[1] in period_set]
+                    prior = [prior_map.get(k) for k in keys if k[1] < request.period_start]
+                    # Unknown days can still satisfy a minimum, but block adoption in validation.
+                    capacity = max(0, (end - request.period_end).days) + sum(
+                        p is None or p.state in (CellState.UNKNOWN, CellState.UNASSIGNED) for p in prior)
+                    cats = [p.leave_category for p in prior if p and p.state == CellState.OFF]
+                    regular = sum(is_reg_off[k] for k in current) + cats.count(LeaveCategory.REGULAR_OFF)
+                    rest = sum(is_rest_day[k] for k in current) + cats.count(LeaveCategory.REST_DAY)
+                    model.Add(regular + capacity >= min_reg)
+                    model.Add(regular + rest + capacity >= min_total)
+
         # 2e. Individual period shift limits
         total_w_expr = sum(is_work[(s.staff_id, d)] for d in period_dates)
         if s.min_shifts_in_period is not None:
@@ -541,30 +582,45 @@ def _build_and_solve_single(
     if streak4_excess:
         obj_terms.append(w.streak4_concentration * sum(streak4_excess))
 
-    # 3c. Holiday off fairness (among home staff of target shifts without heavy mandatory long leave)
+    # Normalize discretionary holiday rest to a full period, excluding fixed leave.
     home_target_staff = [s for s in scope_staff if s.home_shift in target_shift_set]
     if holidays_in_period and len(home_target_staff) >= 2:
-        fair_staff: list[StaffMember] = []
-        for s in home_target_staff:
-            mand_hols = sum(
-                1
-                for hd in holidays_in_period
-                if leave_map.get((s.staff_id, hd), (None, None))[0] == LeaveLockLevel.MANDATORY
-            )
-            if mand_hols <= len(holidays_in_period) // 2:
-                fair_staff.append(s)
-
-        if len(fair_staff) >= 2:
-            max_possible_hol = len(holidays_in_period) + max(
-                (s.prior_holiday_off_count for s in fair_staff), default=0
-            )
+        free_days = {
+            s.staff_id: [hd for hd in holidays_in_period
+                         if leave_map.get((s.staff_id, hd), (None, None))[0] != LeaveLockLevel.MANDATORY]
+            for s in home_target_staff
+        }
+        fair_staff = [s for s in home_target_staff if free_days[s.staff_id]]
+        if len(fair_staff) >= 2 and (w.holiday_fairness_spread or w.holiday_fairness_dev):
+            max_possible_hol = len(holidays_in_period) + max(s.prior_holiday_off_count for s in fair_staff)
             hol_min = model.NewIntVar(0, max_possible_hol, "hol_min")
             hol_max = model.NewIntVar(0, max_possible_hol, "hol_max")
+            holiday_counts = []
             for s in fair_staff:
-                h_expr = s.prior_holiday_off_count + sum(is_off[(s.staff_id, hd)] for hd in holidays_in_period)
+                available = free_days[s.staff_id]
+                count = sum(is_off[(s.staff_id, hd)] for hd in available)
+                if len(available) != len(holidays_in_period):
+                    adjusted = model.NewIntVar(0, len(holidays_in_period), f"holiday_adj_{s.staff_id}")
+                    model.AddDivisionEquality(adjusted, count * len(holidays_in_period) + len(available) // 2,
+                                              len(available))
+                    count = adjusted
+                h_expr = s.prior_holiday_off_count + count
+                holiday_counts.append(h_expr)
                 model.Add(hol_min <= h_expr)
                 model.Add(hol_max >= h_expr)
             obj_terms.append(w.holiday_fairness_spread * (hol_max - hol_min))
+            if w.holiday_fairness_dev:
+                n = len(holiday_counts)
+                total = sum(holiday_counts)
+                deviations = []
+                for i, count in enumerate(holiday_counts):
+                    dev = model.NewIntVar(0, n * max_possible_hol, f"holiday_dev_{i}")
+                    model.AddAbsEquality(dev, n * count - total)
+                    deviations.append(dev)
+                # Sum of absolute deviations from the mean, rounded to whole days.
+                penalty = model.NewIntVar(0, n * max_possible_hol, "holiday_deviation")
+                model.AddDivisionEquality(penalty, sum(deviations) + n // 2, n)
+                obj_terms.append(w.holiday_fairness_dev * penalty)
 
     # 3d. Workload spread & target shift deviation (among home target staff without heavy mandatory leave)
     if len(home_target_staff) >= 2:
@@ -648,7 +704,6 @@ def _build_and_solve_single(
     # Extract assignments & coordination items
     assignments: list[ScheduleAssignment] = []
     coord_items: list[CoordinationItem] = []
-    coord_seq = 0
     signature: dict[tuple[str, date, ShiftType], int] = {}
 
     # Track pending changes per date for cross-shift & chain-swap linking
@@ -670,6 +725,10 @@ def _build_and_solve_single(
             locked_ex = locked_by_key.get((s.staff_id, d))
             ext_base = external_baseline_by_key.get((s.staff_id, d))
 
+            if (s.home_shift not in target_shift_set and not locked_ex and not lv_info
+                    and (not ext_base or ext_base.state in (CellState.UNKNOWN, CellState.UNASSIGNED))):
+                assignments.append(ScheduleAssignment(staff_id=s.staff_id, date=d, state=CellState.UNKNOWN))
+                continue
             if worked_shift is not None:
                 is_pending = False
                 coord_id: Optional[str] = None
@@ -681,14 +740,14 @@ def _build_and_solve_single(
                     and lv_info[0] == LeaveLockLevel.REQUESTED
                     and (s.staff_id, d) not in approved_leave_overrides
                 ):
-                    coord_seq += 1
-                    coord_id = f"COORD-{strategy.key.upper()}-{coord_seq:03d}"
+                    coord_id = f"COORD-LEAVE_ADJUSTMENT-{s.staff_id}-{d.isoformat()}-{worked_shift.value}"
                     is_pending = True
                     reason = "本班缺 Leader" if worked_is_leader else "本班人力不足"
                     coord_items.append(
                         CoordinationItem(
                             coordination_id=coord_id,
                             type=CoordinationType.LEAVE_ADJUSTMENT,
+                            to_shift=worked_shift,
                             reason=reason,
                             staff_id=s.staff_id,
                             staff_name=s.name,
@@ -707,17 +766,17 @@ def _build_and_solve_single(
                     and (s.staff_id, d, worked_shift) not in approved_cross_shifts
                     and not (locked_ex is not None and locked_ex.state == CellState.WORK and locked_ex.shift == worked_shift)
                 ):
-                    coord_seq += 1
-                    coord_id = f"COORD-{strategy.key.upper()}-{coord_seq:03d}"
+                    coord_id = f"COORD-CROSS_SHIFT_SUPPORT-{s.staff_id}-{d.isoformat()}-{worked_shift.value}"
                     is_pending = True
                     orig_desc = (
                         f"原班 {ext_base.shift.value}"
                         if (ext_base is not None and ext_base.state == CellState.WORK and ext_base.shift)
-                        else "原班休假"
+                        else "原班休假" if ext_base and ext_base.state == CellState.OFF else "原班資料未提供"
                     )
                     ci = CoordinationItem(
                         coordination_id=coord_id,
                         type=CoordinationType.CROSS_SHIFT_SUPPORT,
+                        to_shift=worked_shift,
                         reason="跨班支援補齊目標班缺口" + ("（含 Leader）" if worked_is_leader else ""),
                         staff_id=s.staff_id,
                         staff_name=s.name,
@@ -736,13 +795,15 @@ def _build_and_solve_single(
                     ext_base is not None
                     and ext_base.state == CellState.OFF
                     and worked_shift == s.home_shift
+                    and (s.staff_id, d, worked_shift) not in approved_backfills
+                    and not (locked_ex and locked_ex.state == CellState.WORK and locked_ex.shift == worked_shift)
                 ):
-                    coord_seq += 1
-                    coord_id = f"COORD-{strategy.key.upper()}-{coord_seq:03d}"
+                    coord_id = f"COORD-CHAIN_SWAP-{s.staff_id}-{d.isoformat()}-{worked_shift.value}"
                     is_pending = True
                     ci = CoordinationItem(
                         coordination_id=coord_id,
                         type=CoordinationType.CHAIN_SWAP,
+                        to_shift=worked_shift,
                         reason=f"連動補位：填補 {s.home_shift.value} 因跨班支援產生的缺口",
                         staff_id=s.staff_id,
                         staff_name=s.name,
@@ -771,7 +832,14 @@ def _build_and_solve_single(
                 )
             else:
                 lock_lvl = lv_info[0] if lv_info else LeaveLockLevel.SCHEDULED_OFF
-                cat = lv_info[1] if lv_info else LeaveCategory.REST_DAY
+                cat = lv_info[1] if lv_info else (locked_ex.leave_category if locked_ex else None)
+                if request.rules.enforce_statutory_leave_types:
+                    if solver.Value(is_reg_off[(s.staff_id, d)]):
+                        cat = LeaveCategory.REGULAR_OFF
+                    elif solver.Value(is_rest_day[(s.staff_id, d)]):
+                        cat = LeaveCategory.REST_DAY
+                else:
+                    cat = cat or LeaveCategory.REST_DAY
                 assignments.append(
                     ScheduleAssignment(
                         staff_id=s.staff_id,
@@ -798,34 +866,7 @@ def _build_and_solve_single(
     # Run independent validator (Stage 3)
     validation = validate_schedule(request, assignments, coord_items)
 
-    # Compute rich candidate metrics for side-by-side comparison
-    home_summaries = [sm for sm in validation.staff_summaries if sm.home_shift in target_shift_set]
-    hol_vals = [sm.effective_holiday_off_total for sm in home_summaries] or [0]
-    work_vals = [sm.total_work_days for sm in home_summaries] or [0]
-    cross_staff_ids = {c.staff_id for c in coord_items if c.type == CoordinationType.CROSS_SHIFT_SUPPORT}
-    cross_cnt = sum(1 for c in coord_items if c.type == CoordinationType.CROSS_SHIFT_SUPPORT)
-    leave_adj_cnt = sum(1 for c in coord_items if c.type == CoordinationType.LEAVE_ADJUSTMENT)
-    baseline_chg = sum(int(solver.Value(v)) for v in baseline_diff_vars)
-
-    metrics = CandidateMetrics(
-        confirmed_gap_count=sum(1 for a in assignments if a.is_pending_coordination),
-        pending_coordination_count=len(coord_items),
-        cross_shift_support_count=cross_cnt,
-        cross_shift_staff_count=len(cross_staff_ids),
-        leave_adjustment_count=leave_adj_cnt,
-        backup_leader_count=sum(sm.backup_leader_count for sm in home_summaries),
-        total_streak5_count=sum(sm.streak5_count for sm in home_summaries),
-        max_streak5_per_staff=max((sm.streak5_count for sm in home_summaries), default=0),
-        total_streak4_count=sum(sm.streak4_count for sm in home_summaries),
-        max_streak4_per_staff=max((sm.streak4_count for sm in home_summaries), default=0),
-        holiday_off_min=min(hol_vals),
-        holiday_off_max=max(hol_vals),
-        holiday_off_spread=max(hol_vals) - min(hol_vals),
-        work_days_min=min(work_vals),
-        work_days_max=max(work_vals),
-        baseline_changes=baseline_chg,
-        objective_score=int(round(solver.ObjectiveValue())),
-    )
+    metrics = candidate_metrics(request, assignments, coord_items, validation, int(round(solver.ObjectiveValue())))
 
     candidate = CandidateSolution(
         solution_id=f"SOL-{strategy.key.upper()}-{len(previous_work_signatures) + 1}",
@@ -838,6 +879,56 @@ def _build_and_solve_single(
         validation=validation,
     )
     return outcome, candidate, signature
+
+
+def candidate_metrics(
+    request: ScheduleRequest, assignments: list[ScheduleAssignment], coord_items: list[CoordinationItem],
+    validation: ValidationReport, objective_score: int = 0,
+) -> CandidateMetrics:
+    """Recompute counts from cells and independent validation, including external staff."""
+    target_shift_set = set(request.target_shifts)
+    summaries = validation.staff_summaries
+    holidays = {d for d in request.rules.holidays if request.period_start <= d <= request.period_end}
+    fixed = {(lv.staff_id, lv.date) for lv in request.leaves if lv.lock_level == LeaveLockLevel.MANDATORY}
+    baseline = {(a.staff_id, a.date): a for a in request.existing_assignments if a.is_external_shift_baseline}
+    # Compute rich candidate metrics for side-by-side comparison
+    home_summaries = [sm for sm in validation.staff_summaries if sm.home_shift in target_shift_set]
+    hol_vals = []
+    for sm in home_summaries:
+        unavailable = sum((sm.staff_id, d) in fixed for d in holidays)
+        available = len(holidays) - unavailable
+        if not available and holidays:
+            continue
+        prior = sm.effective_holiday_off_total - sm.holiday_off_count
+        discretionary = max(0, sm.holiday_off_count - unavailable)
+        hol_vals.append(prior + (discretionary * len(holidays) + available // 2) // max(1, available))
+    hol_vals = hol_vals or [0]
+    work_vals = [sm.total_work_days for sm in home_summaries] or [0]
+    baseline_chg = sum(
+        1 for a in assignments if (base := baseline.get((a.staff_id, a.date)))
+        and (a.state, a.shift, a.is_leader) != (base.state, base.shift, base.is_leader)
+    )
+    return CandidateMetrics(
+        confirmed_gap_count=sum(a.is_pending_coordination for a in assignments),
+        pending_coordination_count=sum(c.decision == CoordinationDecision.PENDING for c in coord_items),
+        cross_shift_support_count=sum(sm.cross_shift_days for sm in summaries),
+        cross_shift_staff_count=sum(sm.cross_shift_days > 0 for sm in summaries),
+        leave_adjustment_count=sum(sm.adjusted_requested_leaves for sm in summaries),
+        backup_leader_count=sum(sm.backup_leader_count for sm in summaries),
+        target_streak5_count=sum(sm.streak5_count for sm in home_summaries),
+        target_streak4_count=sum(sm.streak4_count for sm in home_summaries),
+        total_streak5_count=sum(sm.streak5_count for sm in summaries),
+        max_streak5_per_staff=max((sm.streak5_count for sm in summaries), default=0),
+        total_streak4_count=sum(sm.streak4_count for sm in summaries),
+        max_streak4_per_staff=max((sm.streak4_count for sm in summaries), default=0),
+        holiday_off_min=min(hol_vals),
+        holiday_off_max=max(hol_vals),
+        holiday_off_spread=max(hol_vals) - min(hol_vals),
+        work_days_min=min(work_vals),
+        work_days_max=max(work_vals),
+        baseline_changes=baseline_chg,
+        objective_score=objective_score,
+    )
 
 
 def _diagnose_infeasibility(request: ScheduleRequest) -> GapDiagnosis:
@@ -989,6 +1080,18 @@ def solve_schedule(request: ScheduleRequest) -> SolveResponse:
             diagnosis=GapDiagnosis(
                 summary="匯入資料存在嚴重錯誤（請先修正預檢紅燈項目後再排班）。",
                 reasons=[i.message for i in preflight.issues if i.severity.value == "ERROR"],
+            ),
+            solve_time_ms=int((time.perf_counter() - t0) * 1000),
+        )
+
+    _, conflicts = resolve_locks(request)
+    if conflicts:
+        return SolveResponse(
+            outcome=SolverOutcomeStatus.INFEASIBLE, preflight=preflight,
+            diagnosis=GapDiagnosis(
+                summary="鎖定指派、必休或協調條件互相衝突。",
+                reasons=[f"{sid} 在 {day} 的固定條件不相容。" for sid, day in sorted(conflicts)],
+                conflict_dates=sorted({day for _, day in conflicts}),
             ),
             solve_time_ms=int((time.perf_counter() - t0) * 1000),
         )

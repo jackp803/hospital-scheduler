@@ -14,7 +14,6 @@ import type {
   ShiftType,
   ProjectListItem,
   ProjectRecord,
-  ScenarioMeta,
   ScheduleAssignment,
   ScheduleRequest,
   SolveResponse,
@@ -92,6 +91,13 @@ export interface CreateMonthlyProjectPayload {
   max_consecutive_work_days?: number;
   min_rest_hours_between_shifts?: number;
   auto_assume_prior_rest?: boolean;
+  preset_mode?: "nursing" | "general";
+  require_leader?: boolean | null;
+  avoid_long_streaks?: boolean;
+  fair_holidays?: boolean;
+  enable_mentoring?: boolean | null;
+  enforce_statutory_leave_types?: boolean;
+  enable_coordination_search?: boolean;
 }
 
 export async function getApiBaseUrl(): Promise<string> {
@@ -183,11 +189,8 @@ export const api = {
   createMonthlyProject: (body: CreateMonthlyProjectPayload): Promise<ProjectRecord> =>
     projectReq("/api/projects/create-monthly", { method: "POST", body: JSON.stringify(body) }),
   health: () => req<{ status: string; version: string }>("/api/health"),
-  listScenarios: () => req<ScenarioMeta[]>("/api/scenarios"),
   listProjects: () => req<ProjectListItem[]>("/api/projects"),
   getProject: (id: string) => projectReq(`/api/projects/${id}`),
-  createFromScenario: (key: string) =>
-    projectReq(`/api/projects/from-scenario/${key}`, { method: "POST" }),
   updateProject: (id: string, request: ScheduleRequest, auditDetail?: string) =>
     projectReq(`/api/projects/${id}`, {
       method: "PUT",

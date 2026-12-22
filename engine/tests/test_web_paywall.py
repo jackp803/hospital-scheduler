@@ -88,6 +88,7 @@ def assert_masked(response):
     assert response["preview_cutoff_date"] == "2026-06-07"
     assert response["masked_days_count"] == 23
     solution = response["solutions"][0]
+    assert all(not s["validation"]["staff_summaries"] for s in response["solutions"])
     assert len({cell["date"] for cell in solution["assignments"]}) == 30
     for cell in solution["assignments"]:
         if cell["date"] <= "2026-06-07":

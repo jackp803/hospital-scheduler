@@ -62,7 +62,10 @@ async function startSidecar(): Promise<void> {
 
   const port = await findFreePort(18421);
   apiBaseUrl = `http://127.0.0.1:${port}`;
+  // Electron derives userData from the product name. Keep installed projects accessible after the rename.
   const dbPath = path.join(app.getPath("userData"), "scheduler.db");
+  const legacyDb = path.join(app.getPath("appData"), "醫院三班排班系統", "scheduler.db");
+  const database = app.isPackaged && !fs.existsSync(dbPath) && fs.existsSync(legacyDb) ? legacyDb : dbPath;
 
   let cmd: string;
   let args: string[];
@@ -72,7 +75,7 @@ async function startSidecar(): Promise<void> {
     const binName = process.platform === "win32" ? "scheduler-engine.exe" : "scheduler-engine";
     const binDir = path.join(process.resourcesPath, "engine-bin");
     cmd = path.join(binDir, binName);
-    args = ["--host", "127.0.0.1", "--port", String(port), "--db", dbPath];
+    args = ["--host", "127.0.0.1", "--port", String(port), "--db", database];
     cwd = binDir;
   } else {
     const repoRoot = path.resolve(__dirname, "..", "..");
@@ -82,7 +85,7 @@ async function startSidecar(): Promise<void> {
         ? path.join(engineDir, ".venv", "Scripts", "python.exe")
         : path.join(engineDir, ".venv", "bin", "python");
     cmd = fs.existsSync(venvPy) ? venvPy : process.platform === "win32" ? "python" : "python3";
-    args = ["-m", "scheduler_engine.sidecar_main", "--host", "127.0.0.1", "--port", String(port), "--db", dbPath];
+    args = ["-m", "scheduler_engine.sidecar_main", "--host", "127.0.0.1", "--port", String(port), "--db", database];
     cwd = engineDir;
   }
 
@@ -119,7 +122,7 @@ async function createWindow(): Promise<void> {
     height: 900,
     minWidth: 1120,
     minHeight: 720,
-    title: "醫院三班共用排班系統",
+    title: "排班軟體",
     backgroundColor: "#F5EFE8",
     webPreferences: {
       preload: path.join(__dirname, "preload.js"),

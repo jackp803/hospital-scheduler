@@ -279,12 +279,13 @@ export function MonthlyInputGrid({ request, initiallyEditing, busy, dirty, onCha
           <tr className="daily-summary"><th scope="row" className="sticky-col">當日可用人數<br/><small>可用／最低 · Leader</small></th>
             {dates.map(day => {
               const available = staff.filter(s => s.home_shift === shift && ![1, 2].includes(stateOf(s.staff_id, day)));
-              const min = request.demands.find(d => d.date === day && d.shift === shift)?.min_staff ?? 0;
+              const demand = request.demands.find(d => d.date === day && d.shift === shift);
+              const min = demand?.min_staff ?? 0;
               const leader = available.some(s => s.formal_leader_shifts.includes(shift) || s.backup_leader_shifts.includes(shift));
               const short = available.length < min;
               return <td key={day} className={hoveredDay === day ? "is-column" : ""}><span className={`badge ${short ? "badge-err" : available.length <= min + 1 ? "badge-warn" : "badge-ok"}`}>
                 {available.length}/{min}</span>
-                <span className={`badge ${leader ? "badge-ok" : "badge-err"}`}>{leader ? "有 L" : "缺 L"}</span></td>;
+                {demand?.require_leader && <span className={`badge ${leader ? "badge-ok" : "badge-err"}`}>{leader ? "有 L" : "缺 L"}</span>}</td>;
             })}</tr>
         </tfoot>
       </table>

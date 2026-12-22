@@ -1,7 +1,7 @@
 {
   "name": "hospital-scheduler-desktop",
   "version": "0.2.0",
-  "description": "醫院三班共用排班系統 — Mac & Windows 雙系統桌面版",
+  "description": "排班軟體，支援一般與護理輪班、多方案比較及 Excel 匯出。",
   "main": "dist-electron/main.js",
   "scripts": {
     "dev:renderer": "vite",
@@ -34,7 +34,7 @@
   },
   "build": {
     "appId": "org.hospital.scheduler.desktop",
-    "productName": "醫院三班排班系統",
+    "productName": "排班軟體",
     "directories": {
       "output": "release"
     },
@@ -63,7 +63,10 @@
           "arch": ["x64"]
         }
       ],
-      "artifactName": "HospitalScheduler-Setup-${version}-win-${arch}.${ext}"
+      "artifactName": "${productName}-Setup-${version}-win-${arch}.${ext}"
+    },
+    "portable": {
+      "artifactName": "${productName}-Portable-${version}-win-${arch}.${ext}"
     },
     "nsis": {
       "oneClick": false,
@@ -79,7 +82,7 @@
           "arch": ["arm64", "x64"]
         }
       ],
-      "artifactName": "HospitalScheduler-${version}-mac-${arch}.${ext}"
+      "artifactName": "${productName}-${version}-mac-${arch}.${ext}"
     }
   }
 }

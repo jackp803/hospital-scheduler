@@ -16,6 +16,7 @@ from .models import (
     CellState,
     CoordinationDecision,
     CoordinationItem,
+    CoordinationType,
     DailyShiftDemand,
     ExistingAssignment,
     LaborSystem,
@@ -106,6 +107,38 @@ def _compute_streaks(
     return max_consec, streak4, streak5, period_runs
 
 
+def resolve_locks(request: ScheduleRequest):
+    """Intersect original locks and conditions, preserving any stronger requirement."""
+    locks: dict[tuple[str, date], ExistingAssignment] = {}
+    conflicts = set()
+    entries = [ex for ex in request.existing_assignments if ex.locked]
+    for fb in request.coordination_feedbacks:
+        if fb.decision in (CoordinationDecision.APPROVED, CoordinationDecision.CONDITIONAL):
+            entries.extend(fb.condition_assignments)
+    for ex in entries:
+        if not request.period_start <= ex.date <= request.period_end:
+            continue
+        key = (ex.staff_id, ex.date)
+        old = locks.get(key)
+        if old and (old.state != ex.state or
+                    (old.state == CellState.WORK and old.shift != ex.shift) or
+                    (old.leave_category and ex.leave_category and old.leave_category != ex.leave_category)):
+            conflicts.add(key)
+            continue
+        locks[key] = ex.model_copy(update={
+            "locked": True,
+            "is_leader": ex.is_leader or bool(old and old.is_leader),
+            "leave_category": ex.leave_category or (old.leave_category if old else None),
+        })
+    for lv in request.leaves:
+        key = (lv.staff_id, lv.date)
+        lock = locks.get(key)
+        if lock and ((lv.lock_level == LeaveLockLevel.MANDATORY and lock.state == CellState.WORK)
+                     or (lock.state == CellState.OFF and lock.leave_category and lock.leave_category != lv.category)):
+            conflicts.add(key)
+    return locks, conflicts
+
+
 def validate_schedule(
     request: ScheduleRequest,
     assignments: Iterable[ScheduleAssignment],
@@ -135,30 +168,27 @@ def validate_schedule(
     approved_leave_overrides: set[tuple[str, date]] = set()
     approved_cross_shifts: set[tuple[str, date, ShiftType]] = set()
     rejected_pairs: set[tuple[str, date, Optional[ShiftType]]] = set()
-    extra_locked: dict[tuple[str, date], ExistingAssignment] = {}
+    approved_backfills = set()
 
     for fb in request.coordination_feedbacks:
         if fb.decision in (CoordinationDecision.APPROVED, CoordinationDecision.CONDITIONAL):
             if fb.type.value == "LEAVE_ADJUSTMENT":
                 approved_leave_overrides.add((fb.staff_id, fb.date))
+            elif fb.type == CoordinationType.CHAIN_SWAP:
+                approved_backfills.add((fb.staff_id, fb.date, fb.to_shift))
             elif fb.to_shift is not None:
                 approved_cross_shifts.add((fb.staff_id, fb.date, fb.to_shift))
-            for cond in fb.condition_assignments:
-                extra_locked[(cond.staff_id, cond.date)] = cond
         elif fb.decision == CoordinationDecision.REJECTED:
             rejected_pairs.add((fb.staff_id, fb.date, fb.to_shift))
 
-    # Index locked existing assignments
-    locked_map: dict[tuple[str, date], ExistingAssignment] = {}
-    external_baseline_staff_ids: set[str] = set()
-    for ex in request.existing_assignments:
-        if ex.locked:
-            locked_map[(ex.staff_id, ex.date)] = ex
-        if ex.is_external_shift_baseline:
-            external_baseline_staff_ids.add(ex.staff_id)
-    for k, cond in extra_locked.items():
-        locked_map[k] = cond
-
+    locked_map, conflicts = resolve_locks(request)
+    for sid, d in sorted(conflicts):
+        violations.append(Violation(code="CONFLICTING_LOCKS", severity=ViolationSeverity.ERROR,
+            message=f"{sid} 在 {d} 的鎖定指派、必休或協調條件互相衝突。", staff_id=sid, date=d))
+    external = {(ex.staff_id, ex.date): ex for ex in request.existing_assignments
+                if ex.is_external_shift_baseline and ex.date in period_date_set}
+    external_baseline_staff_ids = {sid for sid, _ in external}
+    locked_staff_ids = {sid for sid, _ in locked_map}
     # Index pending coordination items by id
     pending_coord_ids: set[str] = {
         c.coordination_id for c in coordination_items if c.decision == CoordinationDecision.PENDING
@@ -194,6 +224,7 @@ def validate_schedule(
         for s in staff_by_id.values()
         if s.home_shift in target_shift_set
         or s.staff_id in staff_in_schedule
+        or s.staff_id in locked_staff_ids
         or s.staff_id in external_baseline_staff_ids
     ]
 
@@ -207,7 +238,16 @@ def validate_schedule(
 
     for s in active_scope_staff:
         for d in period_dates:
-            cells = cell_by_staff_date.get((s.staff_id, d), [])
+            key = (s.staff_id, d)
+            base = external.get(key)
+            if (s.staff_id in external_baseline_staff_ids and s.home_shift not in target_shift_set
+                    and key not in locked_map and key not in leave_map
+                    and (base is None or base.state in (CellState.UNKNOWN, CellState.UNASSIGNED))):
+                msg = f"{s.name} 在 {d} 缺少原班資料，無法確認支援或補位。"
+                incomplete_checks.append(msg)
+                violations.append(Violation(code="MISSING_EXTERNAL_BASELINE", severity=ViolationSeverity.WARNING,
+                    message=msg, date=d, staff_id=s.staff_id))
+            cells = cell_by_staff_date.get(key, [])
             if not cells:
                 incomplete_checks.append(f"{s.name} 在 {d} 缺少排班資料（視為未知，未計為休假）。")
                 violations.append(
@@ -224,6 +264,14 @@ def validate_schedule(
             work_cells = [c for c in cells if c.state == CellState.WORK]
             unknown_cells = [c for c in cells if c.state in (CellState.UNKNOWN, CellState.UNASSIGNED)]
 
+            if any(c.state != CellState.WORK and (c.is_leader or c.is_backup_leader or c.is_pending_coordination)
+                   for c in cells):
+                violations.append(Violation(code="INVALID_OFF_FLAGS", severity=ViolationSeverity.ERROR,
+                    message=f"{s.name} 在 {d} 未出勤，卻有帶班或協調標記。", date=d, staff_id=s.staff_id))
+            if len(cells) > 1 and len(work_cells) != len(cells):
+                violations.append(Violation(code="CONFLICTING_CELL_STATES", severity=ViolationSeverity.ERROR,
+                    message=f"{s.name} 在 {d} 有矛盾或重複的排班格。", date=d, staff_id=s.staff_id))
+
             if unknown_cells:
                 incomplete_checks.append(f"{s.name} 在 {d} 為未知／未排狀態。")
                 violations.append(
@@ -236,7 +284,7 @@ def validate_schedule(
                     )
                 )
 
-            if not request.rules.allow_multiple_shifts_per_day and len(work_cells) > 1:
+            if len(work_cells) > 1:
                 violations.append(
                     Violation(
                         code="MULTIPLE_SHIFTS_SAME_DAY",
@@ -282,6 +330,10 @@ def validate_schedule(
 
             # Check leaves & shift qualification
             lv_info = leave_map.get((s.staff_id, d))
+            fixed_cat = lv_info[1] if lv_info else (locked_ex.leave_category if locked_ex else None)
+            if fixed_cat and any(c.state == CellState.OFF and c.leave_category not in (None, fixed_cat) for c in cells):
+                violations.append(Violation(code="LEAVE_CATEGORY_TAMPERED", severity=ViolationSeverity.ERROR,
+                    message=f"{s.name} 在 {d} 的固定假別應為 {fixed_cat.value}。", date=d, staff_id=s.staff_id))
             for wc in work_cells:
                 if wc.shift is None:
                     violations.append(
@@ -296,6 +348,27 @@ def validate_schedule(
                     continue
 
                 works_by_date_shift[(d, wc.shift)].append(wc)
+
+                key = (s.staff_id, d, wc.shift)
+                pending = [c for c in coordination_items if wc.is_pending_coordination
+                           and c.decision == CoordinationDecision.PENDING and c.staff_id == s.staff_id
+                           and c.date == d and c.to_shift in (None, wc.shift)]
+                tracked = bool(wc.coordination_id) and any(
+                    c.coordination_id == wc.coordination_id for c in pending)
+                if wc.is_pending_coordination and not tracked:
+                    violations.append(Violation(code="UNTRACKED_COORDINATION", severity=ViolationSeverity.ERROR,
+                        message=f"{s.name} 在 {d} 缺少對應的協調單。", date=d, staff_id=s.staff_id))
+                baseline = external.get((s.staff_id, d))
+                if (baseline and baseline.state == CellState.OFF and wc.shift == s.home_shift
+                        and key not in approved_backfills
+                        and not (locked_ex and locked_ex.state == CellState.WORK and locked_ex.shift == wc.shift)
+                        and not (tracked and any(c.type == CoordinationType.CHAIN_SWAP for c in pending))):
+                    violations.append(Violation(code="UNAPPROVED_CHAIN_SWAP", severity=ViolationSeverity.ERROR,
+                        message=f"{s.name} 在 {d} 的原班補位未經同意。", date=d, staff_id=s.staff_id))
+                expected_backup = wc.is_leader and s.is_backup_leader_for(wc.shift) and not s.is_formal_leader_for(wc.shift)
+                if wc.is_backup_leader != expected_backup:
+                    violations.append(Violation(code="INVALID_BACKUP_LEADER", severity=ViolationSeverity.ERROR,
+                        message=f"{s.name} 在 {d} 的候補帶班標記與資格不符。", date=d, staff_id=s.staff_id))
 
                 # Leave violation checks
                 if lv_info is not None:
@@ -313,8 +386,10 @@ def validate_schedule(
                         )
                     elif lock_level == LeaveLockLevel.REQUESTED:
                         is_approved = (s.staff_id, d) in approved_leave_overrides
-                        is_pending_tracked = wc.is_pending_coordination and (
-                            wc.coordination_id is None or wc.coordination_id in pending_coord_ids
+                        is_pending_tracked = tracked and any(
+                            c.type == CoordinationType.LEAVE_ADJUSTMENT or
+                            (c.to_shift is None and c.type == CoordinationType.CROSS_SHIFT_SUPPORT and wc.shift != s.home_shift)
+                            for c in pending
                         )
                         if not is_approved and not is_pending_tracked:
                             violations.append(
@@ -348,9 +423,7 @@ def validate_schedule(
                             and locked_ex.shift == wc.shift
                         )
                         is_approved_cross = (s.staff_id, d, wc.shift) in approved_cross_shifts
-                        is_pending_tracked = wc.is_pending_coordination and (
-                            wc.coordination_id is None or wc.coordination_id in pending_coord_ids
-                        )
+                        is_pending_tracked = tracked and any(c.type == CoordinationType.CROSS_SHIFT_SUPPORT for c in pending)
                         if not (is_locked_same or is_approved_cross or is_pending_tracked):
                             violations.append(
                                 Violation(
@@ -395,6 +468,18 @@ def validate_schedule(
     demands_by_key: dict[tuple[date, ShiftType], DailyShiftDemand] = {
         (dm.date, dm.shift): dm for dm in request.demands if dm.date in period_date_set
     }
+    if not any(sh in target_shift_set for _, sh in demands_by_key):
+        violations.append(Violation(code="NO_DEMANDS_IN_PERIOD", severity=ViolationSeverity.ERROR,
+            message="排班期間沒有目標班別的人力需求。"))
+    else:
+        for d in period_dates:
+            for sh in target_shift_set:
+                if (d, sh) not in demands_by_key:
+                    violations.append(Violation(code="MISSING_DEMAND", severity=ViolationSeverity.ERROR,
+                        message=f"{d} {sh.value} 缺少需求，停班請明列零人。", date=d, shift=sh))
+    if len(demands_by_key) != sum(dm.date in period_date_set for dm in request.demands):
+        violations.append(Violation(code="DUPLICATE_DEMAND", severity=ViolationSeverity.ERROR,
+            message="同日同班有重複的人力需求。"))
     ext_baseline_groups: dict[tuple[date, ShiftType], list[ExistingAssignment]] = defaultdict(list)
     for ex in request.existing_assignments:
         if ex.is_external_shift_baseline and ex.date in period_date_set and ex.state == CellState.WORK and ex.shift is not None:
@@ -451,7 +536,7 @@ def validate_schedule(
                 )
             )
 
-        if dm.require_leader:
+        if dm.require_leader or leaders:
             if len(leaders) == 0:
                 violations.append(
                     Violation(
@@ -564,7 +649,7 @@ def validate_schedule(
         while d_cur < request.period_start:
             p_ex = prior_map.get((s.staff_id, d_cur))
             if p_ex is not None:
-                state_map[d_cur] = p_ex.state
+                state_map[d_cur] = CellState.UNKNOWN if p_ex.state == CellState.UNASSIGNED else p_ex.state
                 work_shift_map[d_cur] = p_ex.shift if p_ex.state == CellState.WORK else None
                 leave_cat_map[d_cur] = p_ex.leave_category
             else:
@@ -573,15 +658,10 @@ def validate_schedule(
                 leave_cat_map[d_cur] = None
             d_cur += timedelta(days=1)
 
-        # Check if immediate prior days for consecutive work check are missing
-        prior_consec_missing = any(
-            state_map[request.period_start - timedelta(days=k)] == CellState.UNKNOWN
-            for k in range(1, max_consec_limit + 1)
-        )
-        if prior_consec_missing and not missing_prior_warned:
+        if CellState.UNKNOWN in state_map.values() and not missing_prior_warned:
             missing_prior_warned = True
             incomplete_checks.append(
-                f"月初缺少上期最後 {max_consec_limit} 天班表，跨月連勤與班間休息檢查尚未完整驗證。"
+                f"{earliest_needed} 起的上期班表不完整，跨月連勤、班間休息或固定週期尚未完整驗證。"
             )
             violations.append(
                 Violation(
@@ -629,7 +709,8 @@ def validate_schedule(
                 state_map[d] = CellState.OFF
                 work_shift_map[d] = None
                 lv = leave_map.get((s.staff_id, d))
-                leave_cat_map[d] = oc.leave_category or (lv[1] if lv else LeaveCategory.REST_DAY)
+                lock = locked_map.get((s.staff_id, d))
+                leave_cat_map[d] = (lv[1] if lv else None) or (lock.leave_category if lock else None) or oc.leave_category
                 total_off += 1
                 if d in holidays_set:
                     hol_off += 1
@@ -666,7 +747,12 @@ def validate_schedule(
             d_next = d_iter + timedelta(days=1)
             s1 = work_shift_map.get(d_iter)
             s2 = work_shift_map.get(d_next)
-            if s1 is not None and s2 is not None and s1 in shift_defs and s2 in shift_defs:
+            if (state_map.get(d_iter) == state_map.get(d_next) == CellState.WORK
+                    and (s1 not in shift_defs or s2 not in shift_defs)):
+                violations.append(Violation(code="MISSING_SHIFT_DEFINITION", severity=ViolationSeverity.ERROR,
+                    message=f"{s.name} 在 {d_iter} 至 {d_next} 缺少班別定義，無法驗證休息時間。",
+                    date=d_next, staff_id=s.staff_id))
+            elif s1 is not None and s2 is not None:
                 end1 = shift_defs[s1].end_offset_minutes
                 start2 = 1440 + shift_defs[s2].start_offset_minutes
                 rest_hours = (start2 - end1) / 60.0
@@ -734,11 +820,9 @@ def validate_schedule(
 
             def _check_statutory(wins: list[tuple[date, date]], min_reg: int, min_reg_rest: int, label: str) -> None:
                 for w_start, w_end in wins:
-                    if w_end > request.period_end:
-                        continue
-                    w_dates = daterange(w_start, w_end)
-                    if any(state_map.get(d, CellState.UNKNOWN) == CellState.UNKNOWN for d in w_dates):
-                        continue
+                    w_dates = daterange(w_start, min(w_end, request.period_end))
+                    remaining = max(0, (w_end - request.period_end).days)
+                    remaining += sum(state_map.get(d) == CellState.UNKNOWN for d in w_dates)
                     reg_cnt = sum(1 for d in w_dates if state_map.get(d) == CellState.OFF and leave_cat_map.get(d) == LeaveCategory.REGULAR_OFF)
                     reg_rest_cnt = sum(
                         1
@@ -746,7 +830,7 @@ def validate_schedule(
                         if state_map.get(d) == CellState.OFF
                         and leave_cat_map.get(d) in (LeaveCategory.REGULAR_OFF, LeaveCategory.REST_DAY)
                     )
-                    if reg_cnt < min_reg:
+                    if reg_cnt + remaining < min_reg:
                         violations.append(
                             Violation(
                                 code="STATUTORY_REGULAR_OFF_VIOLATED",
@@ -756,7 +840,7 @@ def validate_schedule(
                                 staff_id=s.staff_id,
                             )
                         )
-                    if reg_rest_cnt < min_reg_rest:
+                    if reg_rest_cnt + remaining < min_reg_rest:
                         violations.append(
                             Violation(
                                 code="STATUTORY_REG_REST_VIOLATED",

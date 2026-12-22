@@ -34,6 +34,8 @@ def export_schedule_to_xlsx_bytes(
 ) -> bytes:
     """Export a candidate or official schedule to a 4-sheet Excel workbook."""
     wb = Workbook()
+    wb.properties.creator = "排班軟體"
+    wb.properties.title = project_name
 
     # Reusable styles
     header_fill = PatternFill("solid", fgColor="0F766E")
